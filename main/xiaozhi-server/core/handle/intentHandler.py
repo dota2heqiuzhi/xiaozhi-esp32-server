@@ -12,20 +12,10 @@ from core.handle.helloHandle import checkWakeupWords
 from plugins_func.register import Action, ActionResponse
 from core.handle.sendAudioHandle import send_stt_message
 from core.handle.reportHandle import enqueue_tool_report
-from core.utils.stroke_query import (
-    display_character,
-    get_stroke_clarification,
-    get_stroke_follow_up_clarification,
-    looks_like_stroke_query,
-    parse_stroke_follow_up,
-    parse_stroke_query,
-)
 from core.utils.util import remove_punctuation_and_length
 from core.providers.tts.dto.dto import TTSMessageDTO, SentenceType
-from plugins_func.functions.lookup_stroke import lookup_stroke, show_confirmed_stroke
 
 TAG = __name__
-STROKE_FOLLOW_UP_SECONDS = 30
 
 
 async def handle_user_intent(conn: "ConnectionHandler", text, *, spoken=False):
@@ -51,35 +41,6 @@ async def handle_user_intent(conn: "ConnectionHandler", text, *, spoken=False):
     if conn.intent_type == "function_call":
         # The conversation model decides whether to call a tool in its single request.
         return False
-
-    if getattr(conn, "func_handler", None) and conn.func_handler.has_tool("lookup_stroke"):
-        pending = getattr(conn, "pending_stroke_clarification", None)
-        if pending is not None:
-            conn.pending_stroke_clarification = None
-        stroke_query = parse_stroke_query(text, spoken=spoken)
-        is_stroke_request = stroke_query is not None or looks_like_stroke_query(text, spoken=spoken)
-        if spoken and stroke_query and not stroke_query["context_phrase"]:
-            # A single spoken syllable does not identify which homophone to show.
-            stroke_query = None
-        clarification = None
-        if spoken and not is_stroke_request and pending and time.monotonic() < pending[0]:
-            stroke_query = parse_stroke_follow_up(text, pending[1])
-            if stroke_query is None:
-                clarification = get_stroke_follow_up_clarification(text, pending[1])
-        if is_stroke_request and stroke_query is None:
-            clarification = get_stroke_clarification(text, spoken=spoken)
-        if stroke_query or is_stroke_request or clarification is not None:
-            if spoken and clarification is not None:
-                conn.pending_stroke_clarification = (
-                    time.monotonic() + STROKE_FOLLOW_UP_SECONDS, clarification
-                )
-            return await process_intent_result(
-                conn,
-                {"function_call": {"name": "lookup_stroke"}},
-                text,
-                confirmed_stroke=stroke_query,
-                stroke_clarification=clarification.prompt if clarification is not None else None,
-            )
 
     # 使用LLM进行意图分析
     intent_result = await analyze_intent_with_llm(conn, text)
@@ -119,10 +80,7 @@ async def analyze_intent_with_llm(conn: "ConnectionHandler", text):
     return None
 
 
-async def process_intent_result(
-    conn: "ConnectionHandler", intent_result, original_text, *,
-    confirmed_stroke=None, stroke_clarification=None,
-):
+async def process_intent_result(conn: "ConnectionHandler", intent_result, original_text):
     """处理意图识别结果"""
     try:
         # 尝试将结果解析为JSON
@@ -168,10 +126,7 @@ async def process_intent_result(
                 return True
 
             function_args = {}
-            if function_name == "lookup_stroke":
-                # Model arguments cannot authorize a character preview.
-                function_args = confirmed_stroke or {}
-            elif "arguments" in intent_data["function_call"]:
+            if "arguments" in intent_data["function_call"]:
                 function_args = intent_data["function_call"]["arguments"]
                 if function_args is None:
                     function_args = {}
@@ -186,15 +141,6 @@ async def process_intent_result(
             }
 
             display_text = original_text
-            if function_name == "lookup_stroke":
-                character = display_character(**confirmed_stroke) if confirmed_stroke else None
-                if character:
-                    conn.logger.bind(tag=TAG).info(f"本地识别查字: {character}")
-                    display_text = f"查字 {character}"
-                else:
-                    conn.logger.bind(tag=TAG).info("查字需确认组词")
-                    display_text = "查字"
-
             await send_stt_message(conn, display_text)
 
             # 准备工具调用参数
@@ -218,28 +164,10 @@ async def process_intent_result(
                 tool_call_timeout = int(conn.config.get("tool_call_timeout", 30))
                 # 使用统一工具处理器处理所有工具调用
                 try:
-                    if function_name == "lookup_stroke":
-                        if stroke_clarification:
-                            result = ActionResponse(
-                                action=Action.RESPONSE,
-                                result="需要组词确认字形",
-                                response=stroke_clarification,
-                            )
-                            tool_call = None
-                        elif confirmed_stroke:
-                            tool_call = show_confirmed_stroke(
-                                conn, **confirmed_stroke, sentence_id=sentence_id
-                            )
-                        else:
-                            tool_call = lookup_stroke(conn)
-                    else:
-                        tool_call = conn.func_handler.handle_llm_function_call(
-                            conn, function_call_data
-                        )
-                    if tool_call is not None:
-                        result = asyncio.run_coroutine_threadsafe(
-                            tool_call, conn.loop
-                        ).result(timeout=tool_call_timeout)
+                    result = asyncio.run_coroutine_threadsafe(
+                        conn.func_handler.handle_llm_function_call(conn, function_call_data),
+                        conn.loop,
+                    ).result(timeout=tool_call_timeout)
                 except Exception as e:
                     conn.logger.bind(tag=TAG).error(f"工具调用失败: {e}")
                     result = ActionResponse(

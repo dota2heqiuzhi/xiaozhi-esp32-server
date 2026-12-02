@@ -20,7 +20,6 @@ from core.utils.util import (
 )
 from typing import Dict, Any
 from collections import deque
-from dataclasses import replace
 from core.utils.modules_initialize import (
     initialize_modules,
     initialize_tts,
@@ -29,6 +28,7 @@ from core.utils.modules_initialize import (
 from core.handle.reportHandle import report
 from core.providers.tts.default import DefaultTTS
 from concurrent.futures import ThreadPoolExecutor
+from core.utils import recent_dialogue
 from core.utils.dialogue import Message, Dialogue
 from core.providers.asr.dto.dto import InterfaceType
 from core.handle.receiveAudioHandle import handleAudioMessage
@@ -37,7 +37,6 @@ from core.providers.tools.unified_tool_handler import UnifiedToolHandler
 from core.providers.tools.unified_tool_manager import stroke_only_model_tools
 from plugins_func.loadplugins import auto_import_modules
 from plugins_func.register import Action
-from plugins_func.functions.lookup_stroke import begin_stroke_turn
 from core.auth import AuthenticationError
 from config.config_loader import get_private_config_from_api
 from core.providers.tts.dto.dto import ContentType, TTSMessageDTO, SentenceType
@@ -53,7 +52,6 @@ TAG = __name__
 
 # ESP32 固件等待服务端 hello 的总时限是 10 秒，留出网络往返和重连时间。
 HELLO_AUDIO_READY_TIMEOUT = 6
-_ANOTHER_CHARACTER_OFFER = re.compile(r"[?？]|(?:想|再|继续|接着|还可以)(?:帮你)?(?:看|查|写)[^。！？]{0,12}字")
 
 # 工具调用规则 - 用于动态注入提醒
 TOOL_CALLING_RULES = """
@@ -66,7 +64,6 @@ TOOL_CALLING_RULES = """
   3. 知识库检索（当工具列表包含 search_from_ragflow 时，结合用户意图判断是否需要调用）
   4. 查询非今天的农历信息（明天农历、某日宜忌、节气等）
   5. 用户说"拍照"时调用 self_camera_take_photo，默认 question 参数为"描述一下看到的物品"
-  6. 有 lookup_stroke 时，单字写法、字形、笔顺及针对它的补充组词都调用一次，即使刚查过
 
 - **何时无需调用工具：**
   1. `<context>` 中已提供的信息（当前时间、今天日期、今天农历、本地天气等）
@@ -566,6 +563,11 @@ class ConnectionHandler:
                 self.logger.bind(tag=TAG).info(
                     f"快速初始化组件: prompt成功 {prompt[:50]}..."
                 )
+                carried = recent_dialogue.restore(self.device_id)
+                if carried:
+                    for message in carried:
+                        self.dialogue.put(message)
+                    self.logger.bind(tag=TAG).info(f"沿用上次连接的 {len(carried)} 条对话")
 
             """初始化本地组件"""
             if self.vad is None:
@@ -1031,14 +1033,6 @@ class ConnectionHandler:
         ):
             functions = self.func_handler.get_functions()
 
-        stroke_turn = None
-        if depth == 0 and isinstance(query, str) and any(
-            tool.get("function", {}).get("name") == "lookup_stroke" for tool in functions or ()
-        ):
-            if self.client_abort or self.sentence_id != my_sentence_id:
-                return
-            stroke_turn = begin_stroke_turn(self, query, spoken=spoken, sentence_id=my_sentence_id)
-
         # 长对话工具调用规则强化：动态生成基于当前可用工具的提醒
         tool_call_reminder = None
         if use_tool_reminder and depth == 0 and query is not None and functions is not None:
@@ -1091,7 +1085,7 @@ class ConnectionHandler:
                 # 使用支持functions的streaming接口
                 llm_responses = self.llm.response_with_functions(
                     self.session_id,
-                    stroke_turn.model_dialogue(messages) if stroke_turn else messages,
+                    messages,
                     functions=functions,
                 )
             else:
@@ -1188,26 +1182,15 @@ class ConnectionHandler:
                         )
             if self.client_abort or self.sentence_id != my_sentence_id:
                 return
-            # A spelling answer must go through the verifier, even if the model
-            # responded in prose or returned a different tool for a clear query.
-            stroke_call = next(
-                (call for call in tool_calls_list if call["name"] == "lookup_stroke"), None
-            ) if stroke_turn else None
-            if stroke_call is not None:
-                tool_calls_list = [stroke_call]
-            if stroke_turn and stroke_call is None and stroke_turn.needs_lookup_tool():
-                self.logger.bind(tag=TAG).info("混元未调用查字工具，请求补充词语")
-                tool_call_flag = True
-                stroke_turn = replace(stroke_turn, model_called_tool=False)
-                tool_calls_list = [{"name": "lookup_stroke", "id": uuid.uuid4().hex, "arguments": "{}"}]
+            # One screen, one character: keep only the first lookup if the model asked for several.
+            stroke_calls = [call for call in tool_calls_list if call["name"] == "lookup_stroke"]
+            if len(stroke_calls) > 1:
+                tool_calls_list = [call for call in tool_calls_list if call["name"] != "lookup_stroke"] + stroke_calls[:1]
 
             # 🔧 流结束后：function-call 模式但最终没工具调用 → flush buffer 到 TTS
             # 这种情况发生在 LLM 判断不需要调工具、直接给出文字回答时（普通对话）
             if in_function_call_mode and not tool_call_flag and content_buffer:
                 final_text = "".join(content_buffer)
-                ack = stroke_turn.display_acknowledgement() if stroke_turn else None
-                if ack and _ANOTHER_CHARACTER_OFFER.search(final_text):
-                    final_text = ack
                 response_message.append(final_text)
                 self.tts.tts_text_queue.put(
                     TTSMessageDTO(
@@ -1309,13 +1292,8 @@ class ConnectionHandler:
                         f"function_name={tool_call_data['name']}, function_id={tool_call_data['id']}, function_arguments={tool_call_data['arguments']}"
                     )
 
-                    tool_context = (
-                        {"stroke_turn": stroke_turn}
-                        if stroke_turn and tool_call_data["name"] == "lookup_stroke"
-                        else {}
-                    )
                     future = asyncio.run_coroutine_threadsafe(
-                        self.func_handler.handle_llm_function_call(self, tool_call_data, **tool_context),
+                        self.func_handler.handle_llm_function_call(self, tool_call_data),
                         self.loop,
                     )
                     futures_with_data.append((future, tool_call_data))
@@ -1413,6 +1391,15 @@ class ConnectionHandler:
                 self.tts.tts_one_sentence(
                     self, ContentType.TEXT, content_detail=text, sentence_id=sentence_id
                 )
+                if tool_call_data["name"] == "lookup_stroke":
+                    # Keep the call in history: with only the spoken text the model
+                    # later imitates "这是…字" in prose and nothing reaches the screen.
+                    call_id = tool_call_data.get("id") or uuid.uuid4().hex
+                    self.dialogue.put(Message(role="assistant", tool_calls=[{
+                        "id": call_id, "type": "function", "index": 0,
+                        "function": {"name": "lookup_stroke", "arguments": tool_call_data.get("arguments") or "{}"},
+                    }]))
+                    self.dialogue.put(Message(role="tool", tool_call_id=call_id, content=str(result.result or text)))
                 self.dialogue.put(Message(role="assistant", content=text))
             elif result.action == Action.REQLLM:
                 # 收集需要 LLM 处理的工具
@@ -1497,6 +1484,7 @@ class ConnectionHandler:
     async def close(self, ws=None):
         """资源清理方法"""
         try:
+            recent_dialogue.save(self.device_id, self.dialogue.dialogue)
             # 清理 VAD 连接资源
             if (
                     hasattr(self, "vad")
