@@ -10,6 +10,7 @@ from core.handle.abortHandle import handleAbortMessage
 from core.handle.intentHandler import handle_user_intent
 from core.utils.output_counter import check_device_output_limit
 from core.handle.sendAudioHandle import send_stt_message, SentenceType
+from plugins_func.functions.lookup_stroke import stroke_lookup_subtitle
 
 TAG = __name__
 
@@ -108,8 +109,9 @@ async def startToChat(conn: "ConnectionHandler", text, *, spoken=False):
         return
 
     # 意图未被处理，继续常规聊天流程，使用实际文本内容
-    await send_stt_message(conn, actual_text)
-    conn.executor.submit(conn.chat, actual_text)
+    subtitle = stroke_lookup_subtitle(conn, actual_text, spoken=spoken)
+    await send_stt_message(conn, actual_text, display_override=subtitle)
+    conn.executor.submit(conn.chat, actual_text, spoken=spoken)
 
 
 async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):

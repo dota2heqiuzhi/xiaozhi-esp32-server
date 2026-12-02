@@ -48,6 +48,10 @@ async def handle_user_intent(conn: "ConnectionHandler", text, *, spoken=False):
     if await checkWakeupWords(conn, filtered_text):
         return True
 
+    if conn.intent_type == "function_call":
+        # The conversation model decides whether to call a tool in its single request.
+        return False
+
     if getattr(conn, "func_handler", None) and conn.func_handler.has_tool("lookup_stroke"):
         pending = getattr(conn, "pending_stroke_clarification", None)
         if pending is not None:
@@ -77,9 +81,6 @@ async def handle_user_intent(conn: "ConnectionHandler", text, *, spoken=False):
                 stroke_clarification=clarification.prompt if clarification is not None else None,
             )
 
-    if conn.intent_type == "function_call":
-        # 使用支持function calling的聊天方法,不再进行意图分析
-        return False
     # 使用LLM进行意图分析
     intent_result = await analyze_intent_with_llm(conn, text)
     if not intent_result:

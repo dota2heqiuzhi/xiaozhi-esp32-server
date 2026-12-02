@@ -2,6 +2,7 @@ import os
 import sys
 import copy
 import json
+import re
 import uuid
 import time
 import queue
@@ -19,6 +20,7 @@ from core.utils.util import (
 )
 from typing import Dict, Any
 from collections import deque
+from dataclasses import replace
 from core.utils.modules_initialize import (
     initialize_modules,
     initialize_tts,
@@ -32,8 +34,10 @@ from core.providers.asr.dto.dto import InterfaceType
 from core.handle.receiveAudioHandle import handleAudioMessage
 from core.handle.textHandle import handleTextMessage
 from core.providers.tools.unified_tool_handler import UnifiedToolHandler
+from core.providers.tools.unified_tool_manager import stroke_only_model_tools
 from plugins_func.loadplugins import auto_import_modules
 from plugins_func.register import Action
+from plugins_func.functions.lookup_stroke import begin_stroke_turn
 from core.auth import AuthenticationError
 from config.config_loader import get_private_config_from_api
 from core.providers.tts.dto.dto import ContentType, TTSMessageDTO, SentenceType
@@ -49,6 +53,7 @@ TAG = __name__
 
 # ESP32 固件等待服务端 hello 的总时限是 10 秒，留出网络往返和重连时间。
 HELLO_AUDIO_READY_TIMEOUT = 6
+_ANOTHER_CHARACTER_OFFER = re.compile(r"[?？]|(?:想|再|继续|接着|还可以)(?:帮你)?(?:看|查|写)[^。！？]{0,12}字")
 
 # 工具调用规则 - 用于动态注入提醒
 TOOL_CALLING_RULES = """
@@ -61,6 +66,7 @@ TOOL_CALLING_RULES = """
   3. 知识库检索（当工具列表包含 search_from_ragflow 时，结合用户意图判断是否需要调用）
   4. 查询非今天的农历信息（明天农历、某日宜忌、节气等）
   5. 用户说"拍照"时调用 self_camera_take_photo，默认 question 参数为"描述一下看到的物品"
+  6. 有 lookup_stroke 时，单字写法、字形、笔顺及针对它的补充组词都调用一次，即使刚查过
 
 - **何时无需调用工具：**
   1. `<context>` 中已提供的信息（当前时间、今天日期、今天农历、本地天气等）
@@ -913,7 +919,7 @@ class ConnectionHandler:
         self.prompt = prompt
         self.dialogue.update_system_message(self.prompt)
 
-    def chat(self, query, depth=0):
+    def chat(self, query, depth=0, *, spoken=False):
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
 
@@ -939,14 +945,14 @@ class ConnectionHandler:
             # 直接回 Idle，用户什么也听不到。
             #
             # 修复：这里 reset client_abort=False 后再推 FIRST，TTS 线程会正常处理
-            # FIRST 并初始化新会话状态。注意原本在 line 1012 还有一处一样的赋值，
-            # 保留为防御性兜底（即使中间有什么改了它，LLM stream 启动前再确认一次）。
+            # FIRST 并初始化新会话状态。
             self.client_abort = False
-            self.sentence_id = str(uuid.uuid4().hex)
+            my_sentence_id = str(uuid.uuid4().hex)
+            self.sentence_id = my_sentence_id
             self.dialogue.put(Message(role="user", content=query))
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
-                    sentence_id=self.sentence_id,
+                    sentence_id=my_sentence_id,
                     sentence_type=SentenceType.FIRST,
                     content_type=ContentType.ACTION,
                 )
@@ -968,7 +974,8 @@ class ConnectionHandler:
         #
         # 正常路径（无并发）下 my_sentence_id == self.sentence_id，所有检查都是 no-op，
         # 行为与原来完全一致。
-        my_sentence_id = self.sentence_id
+        else:
+            my_sentence_id = self.sentence_id
 
         # 设置最大递归深度，避免无限循环，可根据实际需求调整
         MAX_DEPTH = 5
@@ -989,8 +996,9 @@ class ConnectionHandler:
 
         # 长对话工具调用提醒：当对话轮数较多时，提醒模型正确使用工具
         force_reminder = False  # 是否强制提醒
+        use_tool_reminder = not stroke_only_model_tools(self.config)
 
-        if depth == 0 and query is not None:
+        if use_tool_reminder and depth == 0 and query is not None:
             dialogue_length = len(self.dialogue.dialogue)
             current_turn = dialogue_length // 2
 
@@ -1023,9 +1031,17 @@ class ConnectionHandler:
         ):
             functions = self.func_handler.get_functions()
 
+        stroke_turn = None
+        if depth == 0 and isinstance(query, str) and any(
+            tool.get("function", {}).get("name") == "lookup_stroke" for tool in functions or ()
+        ):
+            if self.client_abort or self.sentence_id != my_sentence_id:
+                return
+            stroke_turn = begin_stroke_turn(self, query, spoken=spoken, sentence_id=my_sentence_id)
+
         # 长对话工具调用规则强化：动态生成基于当前可用工具的提醒
         tool_call_reminder = None
-        if depth == 0 and query is not None and functions is not None:
+        if use_tool_reminder and depth == 0 and query is not None and functions is not None:
             dialogue_length = len(self.dialogue.dialogue)
             # 当对话历史超过4条消息时，注入规则强化
             if dialogue_length > 4:
@@ -1045,7 +1061,7 @@ class ConnectionHandler:
                         tool_call_reminder = (
                             TOOL_CALLING_RULES +
                             f"当前可用工具: {tool_summary}。"
-                            f"仅当用户请求涉及实时信息查询或执行操作时调用，日常对话无需调用。"
+                            f"实时查询、执行操作或使用已提供的查字工具时调用，日常对话无需调用。"
                         )
                         reminder_level = "中"
                     self.logger.bind(tag=TAG).debug(
@@ -1068,22 +1084,18 @@ class ConnectionHandler:
                 )
                 memory_str = future.result()
 
+            messages = self.dialogue.get_llm_dialogue_with_memory(
+                memory_str, self.config.get("voiceprint", {})
+            )
             if self.intent_type == "function_call" and functions is not None:
                 # 使用支持functions的streaming接口
                 llm_responses = self.llm.response_with_functions(
                     self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {})
-                    ),
+                    stroke_turn.model_dialogue(messages) if stroke_turn else messages,
                     functions=functions,
                 )
             else:
-                llm_responses = self.llm.response(
-                    self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {})
-                    ),
-                )
+                llm_responses = self.llm.response(self.session_id, messages)
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM 处理出错 {query}: {e}")
             return None
@@ -1109,9 +1121,10 @@ class ConnectionHandler:
         in_function_call_mode = (
             self.intent_type == "function_call" and functions is not None
         )
-        self.client_abort = False
         emotion_flag = True
         try:
+            if self.client_abort or self.sentence_id != my_sentence_id:
+                return
             for response in llm_responses:
                 if self.client_abort:
                     break
@@ -1173,10 +1186,28 @@ class ConnectionHandler:
                                 content_detail=content,
                             )
                         )
+            if self.client_abort or self.sentence_id != my_sentence_id:
+                return
+            # A spelling answer must go through the verifier, even if the model
+            # responded in prose or returned a different tool for a clear query.
+            stroke_call = next(
+                (call for call in tool_calls_list if call["name"] == "lookup_stroke"), None
+            ) if stroke_turn else None
+            if stroke_call is not None:
+                tool_calls_list = [stroke_call]
+            if stroke_turn and stroke_call is None and stroke_turn.needs_lookup_tool():
+                self.logger.bind(tag=TAG).info("混元未调用查字工具，请求补充词语")
+                tool_call_flag = True
+                stroke_turn = replace(stroke_turn, model_called_tool=False)
+                tool_calls_list = [{"name": "lookup_stroke", "id": uuid.uuid4().hex, "arguments": "{}"}]
+
             # 🔧 流结束后：function-call 模式但最终没工具调用 → flush buffer 到 TTS
             # 这种情况发生在 LLM 判断不需要调工具、直接给出文字回答时（普通对话）
             if in_function_call_mode and not tool_call_flag and content_buffer:
                 final_text = "".join(content_buffer)
+                ack = stroke_turn.display_acknowledgement() if stroke_turn else None
+                if ack and _ANOTHER_CHARACTER_OFFER.search(final_text):
+                    final_text = ack
                 response_message.append(final_text)
                 self.tts.tts_text_queue.put(
                     TTSMessageDTO(
@@ -1210,7 +1241,7 @@ class ConnectionHandler:
         # 必须在 tool_call 处理之前 —— 因为 tool_call 内部有副作用（如 lookup_stroke
         # 通过 MCP 直接推图给设备屏幕、_handle_function_result 调 tts_one_sentence
         # 推工具回复到 TTS 队列等）。被取代的旧 chat 不应该再触发这些副作用。
-        if self.sentence_id != my_sentence_id:
+        if self.client_abort or self.sentence_id != my_sentence_id:
             self.logger.bind(tag=TAG).info(
                 f"chat() depth={depth} 流结束后检测到 sentence_id 不匹配，"
                 f"跳过 tool_call 处理 / LAST 推送"
@@ -1274,10 +1305,13 @@ class ConnectionHandler:
                         f"function_name={tool_call_data['name']}, function_id={tool_call_data['id']}, function_arguments={tool_call_data['arguments']}"
                     )
 
+                    tool_context = (
+                        {"stroke_turn": stroke_turn}
+                        if stroke_turn and tool_call_data["name"] == "lookup_stroke"
+                        else {}
+                    )
                     future = asyncio.run_coroutine_threadsafe(
-                        self.func_handler.handle_llm_function_call(
-                            self, tool_call_data
-                        ),
+                        self.func_handler.handle_llm_function_call(self, tool_call_data, **tool_context),
                         self.loop,
                     )
                     futures_with_data.append((future, tool_call_data))
@@ -1294,13 +1328,13 @@ class ConnectionHandler:
                     # 完全可能已经启动并改写 self.sentence_id。在调用
                     # _handle_function_result 之前再次校验：被取代的旧 chat 不应该
                     # 把工具结果（如 "这是龙字。古诗。"）推进 TTS 队列污染新一轮回复。
-                    if self.sentence_id != my_sentence_id:
+                    if self.client_abort or self.sentence_id != my_sentence_id:
                         self.logger.bind(tag=TAG).info(
                             f"chat() depth={depth} tool 执行完成后检测到 sentence_id "
                             f"不匹配，跳过 _handle_function_result"
                         )
                         return
-                    self._handle_function_result(tool_results, depth=depth)
+                    self._handle_function_result(tool_results, depth=depth, sentence_id=my_sentence_id)
 
         # 存储对话内容
         if len(response_message) > 0:
@@ -1360,7 +1394,9 @@ class ConnectionHandler:
         result = "、".join(datas)
         return result
 
-    def _handle_function_result(self, tool_results, depth):
+    def _handle_function_result(self, tool_results, depth, *, sentence_id=None):
+        if sentence_id is not None and (self.client_abort or self.sentence_id != sentence_id):
+            return
         need_llm_tools = []
 
         for result, tool_call_data in tool_results:
@@ -1370,7 +1406,9 @@ class ConnectionHandler:
                 Action.ERROR,
             ]:  # 直接回复前端
                 text = result.response if result.response else result.result
-                self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=text)
+                self.tts.tts_one_sentence(
+                    self, ContentType.TEXT, content_detail=text, sentence_id=sentence_id
+                )
                 self.dialogue.put(Message(role="assistant", content=text))
             elif result.action == Action.REQLLM:
                 # 收集需要 LLM 处理的工具

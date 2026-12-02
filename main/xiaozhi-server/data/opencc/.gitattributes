@@ -1,0 +1,5 @@
+# Preserve the upstream byte checksums on Windows checkouts as well.
+*.txt text eol=lf
+LICENSE text eol=lf
+SHA256SUMS text eol=lf
+SOURCE text eol=lf

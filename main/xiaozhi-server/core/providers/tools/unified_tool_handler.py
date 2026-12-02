@@ -137,7 +137,7 @@ class UnifiedToolHandler:
         return self.tool_manager.has_tool(tool_name)
 
     async def handle_llm_function_call(
-        self, conn, function_call_data: Dict[str, Any]
+        self, conn, function_call_data: Dict[str, Any], *, stroke_turn=None
     ) -> Optional[ActionResponse]:
         """处理LLM函数调用"""
         try:
@@ -161,12 +161,26 @@ class UnifiedToolHandler:
                     arguments = json.loads(arguments) if arguments else {}
                 except json.JSONDecodeError:
                     self.logger.error(f"无法解析函数参数: {arguments}")
-                    return ActionResponse(
-                        action=Action.ERROR,
-                        response="无法解析函数参数",
-                    )
+                    if function_name != "lookup_stroke" or stroke_turn is None:
+                        return ActionResponse(
+                            action=Action.ERROR,
+                            response="无法解析函数参数",
+                        )
+                    arguments = {}
 
+            if function_name == "lookup_stroke":
+                raw = arguments if isinstance(arguments, dict) else {}
+                arguments = {
+                    key: value for key, value in raw.items()
+                    if key in {"character", "context_phrase", "script", "confirmation_word", "follow_up_action", "evidence", "sense"}
+                    and isinstance(value, str)
+                }
+                position = raw.get("position")
+                if type(position) is int and 1 <= position <= 16:
+                    arguments["position"] = position
             self.logger.debug(f"调用函数: {function_name}, 参数: {arguments}")
+            if function_name == "lookup_stroke":
+                arguments["turn"] = stroke_turn
 
             # 🔧 boilon-v2 customization: skip the upstream "% {function_name}" display
             # message. The original line was:

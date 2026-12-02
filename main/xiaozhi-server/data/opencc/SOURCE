@@ -1,0 +1,7 @@
+Open Chinese Convert (OpenCC) dictionaries
+Official release ver.1.4.2
+Commit 025f371dc76b598d77384fbdab90c937471844d8
+https://github.com/BYVoid/OpenCC/tree/025f371dc76b598d77384fbdab90c937471844d8/data/dictionary
+https://github.com/BYVoid/OpenCC/releases/tag/ver.1.4.2
+The six TSV files are unmodified upstream source files.
+License: Apache-2.0 (included in LICENSE).

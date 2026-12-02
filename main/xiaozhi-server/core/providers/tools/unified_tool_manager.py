@@ -6,6 +6,10 @@ from plugins_func.register import Action, ActionResponse
 from .base import ToolType, ToolDefinition, ToolExecutor
 
 
+def stroke_only_model_tools(config: dict) -> bool:
+    return (config.get("character_lookup") or {}).get("only_model_tool") is True
+
+
 class ToolManager:
     """统一工具管理器，管理所有类型的工具"""
 
@@ -33,10 +37,15 @@ class ToolManager:
             return self._cached_tools
 
         all_tools = {}
+        stroke_only = stroke_only_model_tools(self.conn.config)
         for tool_type, executor in self.executors.items():
+            if stroke_only and tool_type != ToolType.SERVER_PLUGIN:
+                continue
             try:
                 tools = executor.get_tools()
                 for name, definition in tools.items():
+                    if stroke_only and name != "lookup_stroke":
+                        continue
                     if name in all_tools:
                         self.logger.warning(f"工具名称冲突: {name}")
                     all_tools[name] = definition
@@ -78,10 +87,10 @@ class ToolManager:
             # 查找工具类型
             tool_type = self.get_tool_type(tool_name)
             if not tool_type:
-                return ActionResponse(
-                    action=Action.NOTFOUND,
-                    response=f"工具 {tool_name} 不存在",
-                )
+                response = f"工具 {tool_name} 不存在"
+                if stroke_only_model_tools(self.conn.config):
+                    response = "我可以陪你聊天，也可以帮你查字。"
+                return ActionResponse(action=Action.NOTFOUND, response=response)
 
             # 获取对应的执行器
             executor = self.executors.get(tool_type)

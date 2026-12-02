@@ -148,12 +148,16 @@ cython_debug/
 tmp
 .history
 .DS_Store
-main/xiaozhi-server/data
-# 但古诗库相关文件必须纳入 git（boilon-v2 笔顺查询本地诗库）
-# 详见 firmware/docs/poem-database.md
+main/xiaozhi-server/data/*
+# 本地查字使用随源码发布的诗库和词典。
 !main/xiaozhi-server/data/poems_curated.json
 !main/xiaozhi-server/data/poem_index.json
 !main/xiaozhi-server/data/README.md
+!main/xiaozhi-server/data/opencc/
+!main/xiaozhi-server/data/hk-stroke-policy/
+!main/xiaozhi-server/data/hk-stroke-senses.tsv
+!main/xiaozhi-server/data/hk-stroke-sense-frames.tsv
+!main/xiaozhi-server/data/hk-stroke-senses.md
 main/xiaozhi-server/.claude
 
 main/manager-web/node_modules

@@ -11,17 +11,149 @@ from core.handle import intentHandler
 from core.providers.asr.base import ASRProviderBase
 from core.providers.tools.device_mcp import MCPClient
 from core.providers.tools.server_plugins import ServerPluginExecutor
-from core.providers.tts.dto.dto import ContentType, SentenceType
-from core.utils.dialogue import Dialogue
 from core.utils.stroke_query import (
-    display_character, get_stroke_clarification, looks_like_stroke_query,
-    parse_stroke_follow_up, parse_stroke_query, to_simplified,
+    StrokeClarification, display_character, get_stroke_clarification, looks_like_stroke_query,
+    parse_stroke_follow_up, parse_stroke_query, to_simplified, verify_stroke_candidate,
 )
 from plugins_func.functions import lookup_stroke
 from plugins_func.register import Action
 
 
 class StrokeQueryTests(unittest.TestCase):
+    def test_model_candidates_need_evidence_in_the_transcript(self):
+        cases = (
+            ("老師叫我默寫課室，我想望下第二個字係點寫嘅。", "室", "課室", "室"),
+            ("老师说要默写，我忘了恐龙那个词最后一个字的写法，能让我看一下吗？", "龙", "恐龙", "龍"),
+            ("老师说要默写，我忘了恐龙那个词最后一个字的写法，能让我看一下吗？", "龙", "", "龍"),
+            ("不老而货的货字咋写？", "获", "不劳而获", "獲"),
+            ("而获的祸字怎么写？", "获", "不劳而获", "獲"),
+            ("老師叫我默寫課室，我想望下第二個字係點寫嘅。", "課", "課室", None),
+            ("发字怎么写？", "髮", "頭髮", None),
+            ("了洗衣机的。", "機", "洗衣機", None),
+            ("帮我写一句夸海龟的话。", "龜", "海龜", None),
+        )
+        for query, candidate, context, expected in cases:
+            with self.subTest(query=query, candidate=candidate):
+                result = verify_stroke_candidate(query, candidate, context, spoken=True)
+                if expected is None:
+                    self.assertTrue(result is None or isinstance(result, StrokeClarification))
+                else:
+                    self.assertEqual(display_character(**result), expected)
+
+    def test_empty_candidate_requires_local_evidence_and_an_actual_model_tool_call(self):
+        text = "老師叫我默寫課室，我想望下第二個字係點寫嘅。"
+        clarified = verify_stroke_candidate(text, "", "課室", spoken=True)
+        self.assertIsInstance(clarified, StrokeClarification)
+        verified = verify_stroke_candidate(text, "", "課室", spoken=True, allow_empty_candidate=True)
+        self.assertEqual(display_character(**verified), "室")
+        ambiguous = verify_stroke_candidate("发字怎么写？", "", spoken=True, allow_empty_candidate=True)
+        self.assertIsInstance(ambiguous, StrokeClarification)
+
+    def test_spoken_character_marker_misheard_as_zi_requires_the_verified_word(self):
+        cases = {
+            "洗衣机的机子怎么写？": "機",
+            "洗衣機嘅機子點樣寫㗎？": "機",
+            "洗衣機的機子用簡體怎麼寫？": "机",
+            "箱子的子怎么写？": "子",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                args = parse_stroke_query(text, spoken=True)
+                self.assertIsNotNone(args)
+                self.assertEqual(display_character(**args), expected)
+        self.assertFalse(looks_like_stroke_query("洗衣机的机子怎么写？"))
+        for text in (
+            "了洗衣机的。", "机子怎么写？", "洗衣机的衣子怎么写？",
+            "椅子的椅子怎么写？", "孙悟空的孙子怎么写？", "老房的房子怎么写？",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(looks_like_stroke_query(text, spoken=True))
+
+    def test_opencc_resolves_regular_shared_and_contextual_hk_forms(self):
+        cases = {
+            "档案的档字怎么写？": "檔",
+            "洗衣机的机字怎么写？": "機",
+            "洗衣機的機字用簡體怎麼寫？": "机",
+            "杀菌的杀字怎么写？": "殺",
+            "努力的努字怎么写？": "努",
+            "日历的历字怎么写？": "曆",
+            "历史的历字怎么写？": "歷",
+            "闹钟的钟字怎么写？": "鐘",
+            "姓钟的钟字怎么写？": "鍾",
+            "钟子期的钟字怎么写？": "鍾",
+            "头发的发字怎么写？": "髮",
+            "冲茶的冲字怎么写？": "沖",
+            "冲刺的冲字怎么写？": "衝",
+            "机场快线的线字怎么写？": "綫",
+            "电线的线字怎么写？": "線",
+            "线路的线字怎么写？": "線",
+            "家里的里字怎么写？": "裏",
+            "公里的里字怎么写？": "里",
+            "玩具的玩字怎么写？": "玩",
+            "工具的具字怎么写？": "具",
+            "广州的广字怎么写？": "廣",
+            "叙述的叙字怎么写？": "敍",
+            "启用的启字怎么写？": "啟",
+            "粽子的粽字怎么写？": "粽",
+            "化妆的妆字怎么写？": "粧",
+            "乾坤的乾字用簡體怎麼寫？": "乾",
+            "乾淨的乾字用簡體怎麼寫？": "干",
+        }
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                args = parse_stroke_query(query, spoken=True)
+                self.assertIsNotNone(args)
+                self.assertEqual(display_character(**args), expected)
+
+    def test_opencc_does_not_guess_from_an_ambiguous_character_row(self):
+        for query in (
+            "日历和历史的历字怎么写？", "甲历的历字怎么写？", "公里和家里的里字怎么写？",
+            "甲发和头发的发字怎么写？",
+            "理发展的发字怎么写？",
+            "拿东西和拿云的拿字怎么写？", "拿云和拿东西的拿字怎么写？",
+        ):
+            with self.subTest(query=query):
+                self.assertTrue(looks_like_stroke_query(query, spoken=True))
+                self.assertIsNone(parse_stroke_query(query, spoken=True))
+        self.assertIsNone(display_character("历", "", "traditional"))
+        self.assertIsNone(display_character("钟", "", "traditional"))
+
+    def test_everyday_na_uses_the_school_form_and_specific_phrases_keep_their_spelling(self):
+        for word, character, expected in (
+            ("拿雨伞", "拿", "拿"), ("拿筷子", "拿", "拿"), ("拿云", "拿", "拏"),
+            ("日历", "历", "曆"), ("历史", "历", "歷"),
+        ):
+            with self.subTest(word=word):
+                args = verify_stroke_candidate(f"{word}的{character}字怎么写？", character, word, spoken=True)
+                self.assertIsInstance(args, dict)
+                self.assertEqual(display_character(**args), expected)
+
+    def test_distinct_opencc_choices_can_share_one_hong_kong_glyph(self):
+        for character, expected in (("吃", "吃"), ("唇", "唇"), ("皂", "皂"), ("针", "針")):
+            with self.subTest(character=character):
+                self.assertEqual(display_character(character, "", "traditional"), expected)
+
+    def test_opencc_longer_words_take_precedence_over_overlapping_short_words(self):
+        for word, character, expected in (
+            ("三天后", "后", "後"), ("全面包围", "面", "面"), ("心理发展", "发", "發"),
+            ("台风稳健", "台", "台"), ("么凤士多", "么", "么"), ("虱目鱼", "虱", "虱"),
+        ):
+            with self.subTest(word=word):
+                self.assertEqual(display_character(character, word, "traditional"), expected)
+
+    def test_opencc_follow_up_accepts_known_traditional_context_words(self):
+        for query, reply, expected in (
+            ("档字怎么写？", "檔案", "檔"),
+            ("机字怎么写？", "洗衣機", "機"),
+            ("历字怎么写？", "日曆", "曆"),
+        ):
+            with self.subTest(reply=reply):
+                clarification = get_stroke_clarification(query, spoken=True)
+                self.assertIn(reply, clarification.prompt)
+                args = parse_stroke_follow_up(reply, clarification)
+                self.assertIsNotNone(args)
+                self.assertEqual(display_character(**args), expected)
+
     def test_explicit_and_contextual_requests(self):
         cases = {
             "努力的努字怎么写？": "努",
@@ -193,7 +325,7 @@ class StrokeToolTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertIs(result.action, Action.RESPONSE)
-        self.assertIn("少壮不努力，老大徒伤悲", result.response)
+        self.assertEqual(result.response, "这是努力的努字。")
         self.assertEqual(len(sent), 1)
         self.assertGreater(sent[0]["id"], 2)
         self.assertEqual(sent[0]["params"], {
@@ -228,6 +360,34 @@ class StrokeToolTests(unittest.IsolatedAsyncioTestCase):
             preview.assert_awaited_once()
             self.assertEqual(preview.await_args.args[:2], (conn, "http://192.0.2.4/strokes/9f8d.png"))
             self.assertIn("龍", result.result)
+
+    @patch.object(lookup_stroke, "_preview_image", new_callable=AsyncMock)
+    async def test_hong_kong_static_glyph_replaces_known_divergent_order_or_missing_asset(self, preview):
+        with TemporaryDirectory() as folder:
+            (Path(folder) / "4e43.gif").touch()  # 乃 has a general animation with a different stroke order.
+            glyphs = Path(folder) / "hk-glyph"
+            glyphs.mkdir()
+            (glyphs / "4e43.png").touch()
+            (glyphs / "5cef.png").touch()
+            conn = SimpleNamespace(config={"character_lookup": {"asset_directory": folder}}, mcp_client=MCPClient())
+            for glyph, filename in (("乃", "4e43"), ("峯", "5cef")):
+                with self.subTest(glyph=glyph):
+                    result = await lookup_stroke.show_confirmed_stroke(conn, glyph)
+                    self.assertTrue(preview.await_args.args[1].endswith(f"/hk-glyph/{filename}.png"))
+                    self.assertIn("暂时没有香港笔顺动画", result.response)
+
+            await lookup_stroke.show_confirmed_stroke(conn, "乃", script="simplified")
+            self.assertTrue(preview.await_args.args[1].endswith("/4e43.gif"))
+
+    @patch.object(lookup_stroke, "_preview_image", new_callable=AsyncMock)
+    async def test_traditional_request_never_falls_back_to_simplified_image(self, preview):
+        with TemporaryDirectory() as folder:
+            (Path(folder) / "673a.gif").touch()
+            conn = SimpleNamespace(config={"character_lookup": {"asset_directory": folder}}, mcp_client=MCPClient())
+            result = await lookup_stroke.show_confirmed_stroke(conn, "机", "洗衣机")
+            self.assertIn("機", result.response)
+            self.assertIn("暂时找不到", result.response)
+            preview.assert_not_awaited()
 
     async def test_mcp_timeout_cleans_up_the_future(self):
         with TemporaryDirectory() as folder:
@@ -281,55 +441,30 @@ class StrokeToolTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertIs(result.action, Action.RESPONSE)
         self.assertIn("词", result.response)
+        self.assertNotIn("禍", result.response)
         conn.websocket.send.assert_not_awaited()
 
 
 class StrokeIntentTests(unittest.IsolatedAsyncioTestCase):
-    @patch.object(intentHandler, "enqueue_tool_report")
-    @patch.object(intentHandler, "checkWakeupWords", return_value=False)
-    @patch.object(intentHandler, "send_stt_message")
-    async def test_enabled_tool_bypasses_llm_and_queues_tts(self, send_stt, check_wakeup, report):
-        conn = SimpleNamespace(
-            config={},
-            cmd_exit=[],
-            intent_type="function_call",
-            logger=Mock(),
-            loop=asyncio.get_running_loop(),
-            dialogue=Dialogue(),
-            tts=Mock(),
-            mcp_client=None,
-        )
-        conn.func_handler = SimpleNamespace(
-            has_tool=lambda _: True, handle_llm_function_call=AsyncMock()
-        )
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            futures = []
-            conn.executor = SimpleNamespace(submit=lambda work: futures.append(executor.submit(work)))
-            self.assertTrue(await intentHandler.handle_user_intent(conn, "努力的努字怎么写？"))
-            await asyncio.wrap_future(futures[0])
-
-        send_stt.assert_awaited_once_with(conn, "查字 努")
-        conn.func_handler.handle_llm_function_call.assert_not_awaited()
-        (arguments, kwargs) = conn.tts.tts_one_sentence.call_args
-        self.assertEqual(arguments, (conn, ContentType.TEXT))
-        self.assertIn("努字", kwargs["content_detail"])
-        self.assertEqual(kwargs["sentence_id"], conn.sentence_id)
-        self.assertEqual(
-            [call.args[0].sentence_type for call in conn.tts.tts_text_queue.put.call_args_list],
-            [SentenceType.FIRST, SentenceType.LAST],
-        )
-
     @patch.object(intentHandler, "checkWakeupWords", return_value=False)
     async def test_voice_stop_shows_supported_glyph_or_clarifies(self, check_wakeup):
         cases = (
-            ("而获的祸字怎么写？", "獲", "7372.gif"),
-            ("收获的祸字怎么写？", "穫", "7a6b.gif"),
-            ("珑门的珑字怎么写？", "瓏", "74cf.gif"),
-            ("龙门的龙字怎么写？", "龍", "9f8d.gif"),
-            ("货字怎么写？", None, None),
-            ("或有收获的货字怎么写？", None, None),
+            ("拿东西的拿字怎么写？", "拿", "拿东西", "拿", "62ff.gif"),
+            ("而获的祸字怎么写？", "获", "而获", "獲", "7372.gif"),
+            ("收获的祸字怎么写？", "获", "收获", "穫", "7a6b.gif"),
+            ("珑门的珑字怎么写？", "珑", "珑门", "瓏", "74cf.gif"),
+            ("龙门的龙字怎么写？", "龙", "龙门", "龍", "9f8d.gif"),
+            ("洗衣机的机字怎么写？", "机", "洗衣机", "機", "6a5f.gif"),
+            ("洗衣机的机子怎么写？", "机", "洗衣机", "機", "6a5f.gif"),
+            ("档案的档字怎么写？", "档", "档案", "檔", "6a94.gif"),
+            ("乌龟的龟字怎么写？", "龟", "乌龟", "龜", "9f9c.gif"),
+            ("洗衣機的機字用簡體怎麼寫？", "機", "洗衣機", "机", "673a.gif"),
+            ("日历的历字怎么写？", "历", "日历", "曆", "66c6.gif"),
+            ("历史的历字怎么写？", "历", "历史", "歷", "6b77.gif"),
+            ("货字怎么写？", "禍", "禍害", None, None),
+            ("或有收获的货字怎么写？", "货", "或有收获", None, None),
         )
-        for transcript, glyph, filename in cases:
+        for transcript, candidate, context, glyph, filename in cases:
             with self.subTest(transcript=transcript), TemporaryDirectory() as folder:
                 if filename:
                     (Path(folder) / filename).touch()
@@ -339,8 +474,6 @@ class StrokeIntentTests(unittest.IsolatedAsyncioTestCase):
                     intent_type="function_call",
                     logger=Mock(),
                     loop=asyncio.get_running_loop(),
-                    dialogue=Dialogue(),
-                    tts=Mock(),
                     mcp_client=MCPClient(),
                     audio_format="pcm",
                     active_listen_start_id=0,
@@ -351,10 +484,9 @@ class StrokeIntentTests(unittest.IsolatedAsyncioTestCase):
                     need_bind=False,
                     max_output_size=0,
                     client_is_speaking=False,
-                    chat=Mock(),
-                    func_handler=SimpleNamespace(
-                        has_tool=lambda _: True, handle_llm_function_call=AsyncMock()
-                    ),
+                    sentence_id="test-turn",
+                    client_abort=False,
+                    func_handler=SimpleNamespace(has_tool=lambda _: True),
                 )
                 sent = []
 
@@ -367,6 +499,16 @@ class StrokeIntentTests(unittest.IsolatedAsyncioTestCase):
                         )
 
                 conn.websocket = SimpleNamespace(send=send)
+                def call_tool(query, *, spoken):
+                    turn = lookup_stroke.begin_stroke_turn(
+                        conn, query, spoken=spoken, sentence_id=conn.sentence_id
+                    )
+                    return asyncio.run_coroutine_threadsafe(
+                        lookup_stroke.lookup_stroke(conn, candidate, context, "traditional", turn=turn),
+                        conn.loop,
+                    ).result(timeout=3)
+
+                conn.chat = Mock(side_effect=call_tool)
                 provider = SimpleNamespace(
                     stop_ws_connection=Mock(),
                     speech_to_text_wrapper=AsyncMock(
@@ -376,26 +518,26 @@ class StrokeIntentTests(unittest.IsolatedAsyncioTestCase):
                 futures = []
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     conn.executor = SimpleNamespace(
-                        submit=lambda work, *args: futures.append(executor.submit(work, *args))
+                        submit=lambda work, *args, **kwargs: futures.append(executor.submit(work, *args, **kwargs))
                     )
                     # Exercise ASR's normal handoff after an injected transcript.
                     await ASRProviderBase.handle_voice_stop(provider, conn, [bytes(32)])
                     self.assertEqual(len(futures), 1)
-                    await asyncio.wrap_future(futures[0])
+                    result = await asyncio.wrap_future(futures[0])
 
-                conn.chat.assert_not_called()
-                conn.func_handler.handle_llm_function_call.assert_not_awaited()
+                conn.chat.assert_called_once()
+                self.assertEqual(conn.chat.call_args.kwargs, {"spoken": True})
                 stt = [message["text"] for message in sent if message["type"] == "stt"]
                 previews = [message["payload"] for message in sent if message["type"] == "mcp"]
-                readback = conn.tts.tts_one_sentence.call_args.kwargs["content_detail"]
+                readback = result.response
                 if filename:
                     self.assertEqual(len(previews), 1)
                     self.assertTrue(previews[0]["params"]["arguments"]["url"].endswith(filename))
-                    self.assertIn(glyph, stt[0])
+                    self.assertEqual(stt, ["查询中...", f"查字 {glyph}"])
                     self.assertIn(glyph, readback)
                 else:
                     self.assertEqual(previews, [])
-                    self.assertEqual(stt, ["查字"])
+                    self.assertEqual(stt, ["查询中...", "请说词组"])
                     self.assertIn("说词就可以", readback)
                 self.assertNotIn("祸", stt[0])
                 self.assertNotIn("禍", readback)
