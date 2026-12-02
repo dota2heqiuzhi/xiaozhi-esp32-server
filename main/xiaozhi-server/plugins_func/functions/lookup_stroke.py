@@ -41,7 +41,7 @@ TAG = __name__
 logger = setup_logging()
 
 # Boilon V2 firmware rewrites this exact prefix to the Hong Kong LAN when available.
-DEFAULT_IMAGE_BASE_URL = "http://175.178.247.160:18090/strokes"
+DEFAULT_IMAGE_BASE_URL = "http://192.168.1.170:8090/strokes"  # home LAN only (2026-12-02)
 MCP_TOOL_NAME = "self.screen.preview_image"
 MCP_TIMEOUT_SECONDS = 5
 STROKE_FOLLOW_UP_SECONDS = 30
