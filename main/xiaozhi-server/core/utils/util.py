@@ -607,3 +607,34 @@ def get_system_error_response(config: dict) -> str:
         str: 系统错误时的回复
     """
     return config.get("system_error_response", "主人，小智现在有点忙，我们稍后再试吧。")
+
+
+# Spoken replies when the chat model cannot answer. The child hears these, so
+# they say what to do next instead of a generic "busy".
+LLM_ERROR_REPLIES = {
+    "account": "小智的大脑暂时连不上了，请爸爸妈妈帮我检查一下吧。",
+    "network": "小智刚才没连上网络，等一会儿再问我吧。",
+}
+
+
+def classify_llm_error(error: BaseException) -> str:
+    """Sort a chat-model failure into account / network / other.
+
+    account: the provider refused the key or the account (quota used up,
+    billing off, bad key). Retrying will not help until a parent fixes it.
+    network: timeouts, connection failures and rate limits, which usually pass.
+    """
+    status = getattr(error, "status_code", None)
+    text = str(error).lower()
+    if status in (401, 402, 403) or "401008" in text or "quota" in text:
+        return "account"
+    name = type(error).__name__.lower()
+    if status == 429 or "timeout" in name or "connection" in name:
+        return "network"
+    return "other"
+
+
+def get_llm_error_response(config: dict, error: BaseException) -> tuple[str, str]:
+    """Return (kind, spoken reply) for a chat-model failure."""
+    kind = classify_llm_error(error)
+    return kind, LLM_ERROR_REPLIES.get(kind) or get_system_error_response(config)

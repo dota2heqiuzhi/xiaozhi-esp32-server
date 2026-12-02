@@ -45,7 +45,7 @@ from config.logger import setup_logging, build_module_string, create_connection_
 from config.manage_api_client import DeviceNotFoundException, DeviceBindException
 from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import VoiceprintProvider
-from core.utils.util import get_system_error_response
+from core.utils.util import get_llm_error_response
 from core.utils import textUtils
 
 
@@ -1219,13 +1219,17 @@ class ConnectionHandler:
                 )
                 content_buffer.clear()
         except Exception as e:
-            self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
+            kind, reply = get_llm_error_response(self.config, e)
+            self.logger.bind(tag=TAG).error(
+                f"LLM_UNAVAILABLE kind={kind} status={getattr(e, 'status_code', None)} "
+                f"LLM stream processing error: {e}"
+            )
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
                     sentence_id=my_sentence_id,
                     sentence_type=SentenceType.MIDDLE,
                     content_type=ContentType.TEXT,
-                    content_detail=get_system_error_response(self.config),
+                    content_detail=reply,
                 )
             )
             if depth == 0:
