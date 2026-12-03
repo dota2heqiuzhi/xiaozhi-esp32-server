@@ -79,7 +79,11 @@ class ASRProvider(ASRProviderBase):
             raw = await asyncio.to_thread(self._decode, artifacts.pcm_bytes)
             text = lang_tag_filter(raw)
             content = text["content"] if isinstance(text, dict) else text
-            logger.bind(tag=TAG).debug(f"语音识别耗时: {time.time() - start:.3f}s | 结果: {content}")
+            # INFO 只记耗时和时长（不记文字），便于长期观察延迟。
+            logger.bind(tag=TAG).info(
+                f"ASR_TIMING asr_s={time.time() - start:.3f} audio_s={len(artifacts.pcm_bytes) / 32000:.2f}"
+            )
+            logger.bind(tag=TAG).debug(f"语音识别结果: {content}")
             return text, artifacts.file_path
         except Exception as e:
             logger.bind(tag=TAG).error(f"语音识别失败: {e}", exc_info=True)
