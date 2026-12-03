@@ -268,9 +268,10 @@ class AudioHandshakeTests(unittest.IsolatedAsyncioTestCase):
 
         conn.asr.speech_to_text_wrapper = transcribe
         chat = AsyncMock(side_effect=lambda *args, **kwargs: chat_accepted.set())
+        # Never let a test reach the real voice archive in the prod container.
         with patch.object(asr_base, "startToChat", chat), patch.object(
             asr_base, "enqueue_asr_report"
-        ) as report:
+        ) as report, patch.object(asr_base, "archive_utterance"):
             await conn.asr.open_audio_channels(conn)
             try:
                 for message in (start, b"older turn", stop):

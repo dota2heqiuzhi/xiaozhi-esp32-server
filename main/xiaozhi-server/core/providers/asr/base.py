@@ -17,6 +17,7 @@ from config.logger import setup_logging
 from core.providers.asr.dto.dto import InterfaceType
 from core.handle.receiveAudioHandle import startToChat
 from core.handle.reportHandle import enqueue_asr_report
+from core.utils.voice_archive import archive_utterance
 from core.utils.util import remove_punctuation_and_length
 from typing import Optional, Tuple, List, NamedTuple, TYPE_CHECKING
 
@@ -82,7 +83,9 @@ class ASRProviderBase(ABC):
     async def handle_voice_stop(self, conn: "ConnectionHandler", asr_audio_task: List[bytes]):
         """并行处理ASR和声纹识别"""
         listen_start_id = conn.active_listen_start_id
+        ended_at = time.time()
         if listen_start_id != conn.latest_listen_start_id:
+            archive_utterance(conn, asr_audio_task, ended_at, superseded=True)
             return
         try:
             total_start_time = time.monotonic()
@@ -114,11 +117,22 @@ class ASRProviderBase(ABC):
                     asr_task, voiceprint_task, return_exceptions=True
                 )
             else:
-                asr_result = await asr_task
+                try:
+                    asr_result = await asr_task
+                except Exception as e:
+                    asr_result = e
                 voiceprint_result = None
 
             # A newer listen.start can arrive while recognition is awaiting its result.
-            if listen_start_id != conn.latest_listen_start_id:
+            superseded = listen_start_id != conn.latest_listen_start_id
+            if isinstance(asr_result, Exception):
+                archive_utterance(conn, asr_audio_task, ended_at,
+                                  asr_error=str(asr_result) or type(asr_result).__name__,
+                                  superseded=superseded)
+            else:
+                archive_utterance(conn, asr_audio_task, ended_at,
+                                  asr_text=asr_result[0], superseded=superseded)
+            if superseded:
                 return
 
             # 记录识别结果 - 检查是否为异常
